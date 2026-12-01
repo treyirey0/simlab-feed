@@ -5,6 +5,7 @@ Outputs (all under data/):
   live/YYYY-MM-DD.json        same, kept per day
   box/<gameId>.json           full box score for each finished game (Layer 1 mirror going forward)
   injuries/latest.json        newest official injury report: url, time, raw text lines, parsed rows
+  schedule/upcoming.json      next 4 game dates: [away, home, gameId, tipoff UTC]
   stats/<table>.json          stats.nba.com tables (team base/advanced, player base), every 6 hours if reachable
   meta.json                   when each part last refreshed and any errors
 """
@@ -119,6 +120,17 @@ def backfill(meta, cap=150):
         except Exception as ex:
             meta["errors"].append(f"backfill {gid}: {ex}")
     meta["backfill"] = {"at": now_iso(), "saved": done, "left": max(len(todo) - done, 0), "season": sched.get("seasonYear")}
+    # upcoming slate: the next 4 game dates (ET), for the cloud slate builder
+    today = dt.datetime.now(ET).strftime("%Y-%m-%d")
+    days = {}
+    for d in sched["gameDates"]:
+        for g in d["games"]:
+            day = (g.get("gameDateEst") or "")[:10]
+            if day >= today and g["gameId"][:3] in ("002", "006"):
+                days.setdefault(day, []).append([g["awayTeam"]["teamTricode"], g["homeTeam"]["teamTricode"], g["gameId"], g.get("gameDateTimeUTC")])
+    keep = dict(sorted(days.items())[:4])
+    write("schedule/upcoming.json", {"at": now_iso(), "days": keep})
+    meta["schedule"] = {"at": now_iso(), "next": list(keep)[:1], "games": sum(len(v) for v in keep.values())}
 
 
 def injury_candidates(now_et):
@@ -248,7 +260,7 @@ def main():
     old = os.path.join(ROOT, "meta.json")
     if os.path.exists(old):
         prev = json.load(open(old))
-        meta.update({k: prev[k] for k in ("live", "injuries", "backfill", "stats") if k in prev})
+        meta.update({k: prev[k] for k in ("live", "injuries", "backfill", "stats", "schedule") if k in prev})
     for step in (scores, injuries, backfill, stats_scan):
         try:
             step(meta)
