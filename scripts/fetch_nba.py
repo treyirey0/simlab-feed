@@ -142,7 +142,10 @@ TEAMS = {"Atlanta Hawks": "ATL", "Boston Celtics": "BOS", "Brooklyn Nets": "BKN"
          "New York Knicks": "NYK", "Oklahoma City Thunder": "OKC", "Orlando Magic": "ORL", "Philadelphia 76ers": "PHI",
          "Phoenix Suns": "PHX", "Portland Trail Blazers": "POR", "Sacramento Kings": "SAC", "San Antonio Spurs": "SAS",
          "Toronto Raptors": "TOR", "Utah Jazz": "UTA", "Washington Wizards": "WAS"}
-ROW = re.compile(r"(?P<name>[A-Z][\w.'\- ]+?, [\w.'\- ]+?)\s+(?P<status>Out|Doubtful|Questionable|Probable|Available)\s*(?P<reason>.*)$")
+# The PDF's text comes out with spaces stripped ("Furphy,Johnny", "IndianaPacers"), so match names without spaces.
+ROW = re.compile(r"(?P<last>[A-Z][\w.'\-]*(?: [\w.'\-]+)*), ?(?P<first>[A-Z][\w.'\-]*(?: [\w.'\-]+)?)\s+"
+                 r"(?P<status>Out|Doubtful|Questionable|Probable|Available)\b\s*(?P<reason>.*)$")
+SUFFIX = re.compile(r"(?<=[a-z])(Jr\.|Sr\.|II|III|IV)$")
 
 
 def injuries(meta):
@@ -158,22 +161,40 @@ def injuries(meta):
         with pdfplumber.open(io.BytesIO(r.content)) as pdf:
             for page in pdf.pages:
                 lines += [ln.strip() for ln in (page.extract_text() or "").splitlines() if ln.strip()]
-        rows, team = [], ""
-        for ln in lines:
+        rows, team, day, game, pending = [], "", "", "", []
+        for i, ln in enumerate(lines):
+            dm = re.search(r"(\d\d)/(\d\d)/(\d{4})", ln)
+            if dm:
+                day = f"{dm.group(3)}-{dm.group(1)}-{dm.group(2)}"
+            gm = re.search(r"\b([A-Z]{3})@([A-Z]{3})\b", ln)
+            if gm:
+                game = f"{day} {gm.group(0)}"
             for full, abbr in TEAMS.items():  # team name opens the first row of each team
-                if full in ln:
-                    team, ln = abbr, ln.split(full, 1)[1].strip()
-                    break
+                for form in (full, full.replace(" ", "")):
+                    if form in ln:
+                        team, ln = abbr, ln.split(form, 1)[1].strip()
+                        break
+                else:
+                    continue
+                break
+            if "NOTYETSUBMITTED" in ln.replace(" ", "").upper():
+                pending.append([team, game])
             m = ROW.search(ln)
             if m:
-                last, first = [s.strip() for s in m.group("name").split(",", 1)]
-                rows.append([team, f"{first} {last}", m.group("status"), m.group("reason").strip()])
+                last = SUFFIX.sub(r" \1", m.group("last"))
+                reason = m.group("reason").strip()
+                if not reason:  # long reasons wrap onto the line above and below
+                    prev = lines[i - 1] if i else ""
+                    nxt = lines[i + 1] if i + 1 < len(lines) else ""
+                    reason = " ".join(x for x in (prev if prev.startswith(("Injury", "GLeague", "League")) else "",
+                                                  nxt if not ROW.search(nxt) and "@" not in nxt else "") if x)
+                rows.append([team, f"{m.group('first')} {last}", m.group("status"), reason, game])
         doc = {"report": f"Official NBA injury report, {t.strftime('%I:%M %p')} ET, {t.strftime('%Y-%m-%d')}",
                "source": url, "asof": t.strftime("%Y-%m-%d"), "at": now_iso(),
-               "rows": rows, "lines": lines,
-               "notes": "rows = best-effort parse [team, name, status, reason]; check lines if a row looks off."}
+               "rows": rows, "not_submitted": pending, "lines": lines,
+               "notes": "rows = [team, name, status, reason, 'YYYY-MM-DD AWAY@HOME']; not_submitted = [team, game]."}
         write("injuries/latest.json", doc)
-        meta["injuries"] = {"at": doc["at"], "report": doc["report"], "rows": len(rows)}
+        meta["injuries"] = {"at": doc["at"], "report": doc["report"], "rows": len(rows), "not_submitted": len(pending)}
         return
     meta["errors"].append("injuries: no report PDF found in the last 30 hours")
 
