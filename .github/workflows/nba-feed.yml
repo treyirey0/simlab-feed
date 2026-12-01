@@ -1,0 +1,34 @@
+name: SimLab NBA feed
+
+on:
+  schedule:
+    # Every 15 min from 11:00 to 07:59 UTC (5 AM–1:59 AM Central): injury reports + games.
+    - cron: "7,22,37,52 11-23,0-7 * * *"
+  workflow_dispatch: {}   # "Run workflow" button for an on-demand refresh
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nba-feed
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests pdfplumber
+      - run: python scripts/fetch_nba.py
+      - name: Commit new data
+        run: |
+          git config user.name "simlab-feed"
+          git config user.email "simlab-feed@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then echo "no change"; exit 0; fi
+          git commit -m "feed: $(date -u +%Y-%m-%dT%H:%MZ)"
+          git pull --rebase -q && git push -q
