@@ -5,6 +5,7 @@ Outputs (all under data/):
   live/YYYY-MM-DD.json        same, kept per day
   box/<gameId>.json           full box score for each finished game (Layer 1 mirror going forward)
   injuries/latest.json        newest official injury report: url, time, raw text lines, parsed rows
+  stats/<table>.json          stats.nba.com tables (team base/advanced, player base), every 6 hours if reachable
   meta.json                   when each part last refreshed and any errors
 """
 import datetime as dt
@@ -19,17 +20,29 @@ import requests
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 ET = ZoneInfo("America/New_York")
-HDRS = {"User-Agent": "Mozilla/5.0 (SimLab feed)", "Referer": "https://www.nba.com/"}
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+HDRS = {"User-Agent": UA, "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://www.nba.com", "Referer": "https://www.nba.com/"}
+STATS_HDRS = dict(HDRS, **{"x-nba-stats-origin": "stats", "x-nba-stats-token": "true", "Connection": "keep-alive"})
+MIRROR = ("https://cdn.nba.com/static/json/", "https://nba-prod-us-east-1-mediaops-stats.s3.amazonaws.com/NBA/")
 SCOREBOARD = "https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json"
 BOX = "https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{gid}.json"
 INJ = "https://ak-static.cms.nba.com/referee/injury/Injury-Report_{d}_{t}.pdf"
 STATUS = {1: "pre", 2: "live", 3: "final"}
 
 
-def get(url, timeout=20):
-    r = requests.get(url, headers=HDRS, timeout=timeout)
-    r.raise_for_status()
-    return r
+def get(url, timeout=20, headers=None):
+    """GET with browser headers; for cdn.nba.com, retry once on nba.com's S3 copy if refused."""
+    try:
+        r = requests.get(url, headers=headers or HDRS, timeout=timeout)
+        r.raise_for_status()
+        return r
+    except requests.RequestException:
+        if not url.startswith(MIRROR[0]):
+            raise
+        r = requests.get(url.replace(*MIRROR), headers=headers or HDRS, timeout=timeout)
+        r.raise_for_status()
+        return r
 
 
 def write(rel, obj):
@@ -165,6 +178,46 @@ def injuries(meta):
     meta["errors"].append("injuries: no report PDF found in the last 30 hours")
 
 
+STATS = "https://stats.nba.com/stats/"
+SEASON = "2026-27"
+STATS_TABLES = {  # file name -> (endpoint, extra params)
+    "team_base": ("leaguedashteamstats", {"MeasureType": "Base", "PerMode": "PerGame"}),
+    "team_advanced": ("leaguedashteamstats", {"MeasureType": "Advanced", "PerMode": "PerGame"}),
+    "team_advanced_last10": ("leaguedashteamstats", {"MeasureType": "Advanced", "PerMode": "PerGame", "LastNGames": "10"}),
+    "player_base": ("leaguedashplayerstats", {"MeasureType": "Base", "PerMode": "PerGame"}),
+    "player_base_last12": ("leaguedashplayerstats", {"MeasureType": "Base", "PerMode": "PerGame", "LastNGames": "12"}),
+}
+BASE_PARAMS = {"Season": SEASON, "SeasonType": "Regular Season", "LeagueID": "00", "LastNGames": "0", "Month": "0",
+               "OpponentTeamID": "0", "PaceAdjust": "N", "PlusMinus": "N", "Rank": "N", "Period": "0",
+               "PORound": "0", "TeamID": "0", "Outcome": "", "Location": "", "SeasonSegment": "", "DateFrom": "",
+               "DateTo": "", "VsConference": "", "VsDivision": "", "GameSegment": "", "Conference": "",
+               "Division": "", "ShotClockRange": "", "PlayerExperience": "", "PlayerPosition": "",
+               "StarterBench": "", "TwoWay": "0", "GameScope": "", "College": "", "Country": "", "DraftYear": "",
+               "DraftPick": "", "Height": "", "Weight": "", "ISTRound": ""}
+
+
+def stats_scan(meta):
+    """Pull key stats.nba.com tables into data/stats/. Runs at most every 6 hours; stats.nba.com often refuses cloud machines."""
+    last = meta.get("stats", {}).get("at", "")
+    if last and (dt.datetime.now(dt.timezone.utc) - dt.datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)) < dt.timedelta(hours=6) and not os.environ.get("FORCE_STATS"):
+        return
+    got = []
+    for name, (endpoint, extra) in STATS_TABLES.items():
+        try:
+            r = requests.get(STATS + endpoint, params=dict(BASE_PARAMS, **extra), headers=STATS_HDRS, timeout=30)
+            r.raise_for_status()
+            rs = r.json()["resultSets"][0]
+            write(f"stats/{name}.json", {"at": now_iso(), "season": SEASON, "endpoint": endpoint, "params": extra,
+                                          "headers": rs["headers"], "rows": rs["rowSet"]})
+            got.append(name)
+        except Exception as ex:
+            meta["errors"].append(f"stats {name}: {str(ex)[:160]}")
+            if not got:  # first table refused: stats.nba.com is blocking this machine, stop trying
+                break
+    if got:
+        meta["stats"] = {"at": now_iso(), "tables": got}
+
+
 def now_iso():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -174,15 +227,15 @@ def main():
     old = os.path.join(ROOT, "meta.json")
     if os.path.exists(old):
         prev = json.load(open(old))
-        meta.update({k: prev[k] for k in ("live", "injuries", "backfill") if k in prev})
-    for step in (scores, injuries, backfill):
+        meta.update({k: prev[k] for k in ("live", "injuries", "backfill", "stats") if k in prev})
+    for step in (scores, injuries, backfill, stats_scan):
         try:
             step(meta)
         except Exception as ex:
             meta["errors"].append(f"{step.__name__}: {ex}")
     write("meta.json", meta)
     print(json.dumps(meta, indent=1))
-    return 1 if len(meta["errors"]) >= 2 and "live" not in meta else 0
+    return 0  # errors are recorded in data/meta.json; partial data still gets committed
 
 
 if __name__ == "__main__":
