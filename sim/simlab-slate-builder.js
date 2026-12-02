@@ -74,6 +74,7 @@ function slateFor(feed, date) {
 
 function main() {
   const feed = arg('feed'), jsDir = arg('js'), out = arg('out') || 'slate.json';
+  globalThis.AUGMENT = process.argv.includes('--augment');
   const prev = arg('prev') && fs.existsSync(arg('prev')) ? JSON.parse(fs.readFileSync(arg('prev'))) : {};
   const P0 = typeof prev.json === 'string' ? JSON.parse(prev.json) : prev;
   if (jsDir) { require(path.resolve(jsDir, 'simlab-backtest.js')); require(path.resolve(jsDir, 'simlab-patterns.js')); }
@@ -111,24 +112,52 @@ function main() {
       r1(mean(h.map(r => r.q[0] + r.q[1]))), r1(mean(h.map(r => r.pts - r.q[0] - r.q[1]))), r1(mean(h.map(r => r.pts + r.opp.pts)))];
   }
 
-  /* ---- players: 12+ games, 16+ min over last 12, played in one of team's last 3, top 9 per team ---- */
+  /* ---- players: 12+ games, 16+ min over last 12, played in one of team's last 3, top 9 per team ----
+     Dec 2 (Trey): also add players coming back from injury or newly traded, who the 12-game rule leaves out:
+     1-11 games this season (any team), 16+ min on average, latest team = tonight's team, and either played in the
+     team's last game or listed on tonight's injury report as Available / Probable / Questionable. Averages use
+     their games this season (all teams). Up to 3 such players per team, on top of the 9 regulars. */
+  const inj = JSON.parse(fs.readFileSync(path.join(feed, 'data', 'injuries', 'latest.json')));
+  const nmz = x => String(x || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z]/g, '');
+  const injTonight = (inj.rows || []).filter(r => r[4] && r[4].startsWith(date) && slateTeams.has(r[0]) && !/^GLeague/.test(r[3] || ''));
+  const injStatus = new Map(injTonight.map(r => [r[0] + '|' + nmz(r[1]), r[2]]));
   const PL = {}; for (const gm of games) for (const r of P.get(gm.g) || []) { if (r.min <= 0) continue; const side = r.tm === gm.A.tm ? gm.A : gm.H; (PL[r.pid] = PL[r.pid] || []).push({ ...r, home: side.home, opp: side.opp.tm }); }
   const pvPrev = new Map((P0.p || []).map(x => [String(x[0]), x[5]]));
-  const p = [];
+  const row = (pid, L, tm, n) => { const l12 = L.slice(-12); return [+pid, L[0].name, tm, n, [r1(mean(l12.map(z => z.min))), r1(mean(l12.map(z => z.pts))), r1(mean(l12.map(z => z.reb))), r1(mean(l12.map(z => z.ast))), r1(mean(l12.map(z => z.tpm)))],
+    pvPrev.get(pid) ?? null, l12.map(z => [+z.d.slice(5).replace('-', ''), z.opp, z.home ? 1 : 0, Math.round(z.min), z.pts, z.reb, z.ast, z.tpm])]; };
+  function returners(tm, have) {
+    const lastG = (H[tm] || []).slice(-1).map(r => r.g)[0], out = [];
+    for (const [pid, L] of Object.entries(PL)) {
+      if (have.has(String(pid)) || L[L.length - 1].tm !== tm) continue;
+      const st = injStatus.get(tm + '|' + nmz(L[0].name)), S = L.filter(z => z.tm === tm);
+      if (L.length >= 12 && S.length >= 12) continue;                      // regular path already decided
+      if (st && /^(Out|Doubtful)$/.test(st)) continue;
+      const back = (st && /^(Available|Probable|Questionable)$/.test(st)) || L[L.length - 1].g === lastG;
+      if (!back || mean(L.slice(-12).map(z => z.min)) < 16) continue;
+      out.push(row(pid, L, tm, L.length));
+    }
+    return out.sort((a, b) => b[4][0] - a[4][0]).slice(0, 3);
+  }
+  const p = [], added = [];
   for (const tm of slate.flat()) {
     const last3 = new Set((H[tm] || []).slice(-3).map(r => r.g)), cand = [];
     for (const [pid, L] of Object.entries(PL)) {
       if (L[L.length - 1].tm !== tm) continue;
       const S = L.filter(z => z.tm === tm), l12 = S.slice(-12);
       if (S.length < 12 || mean(l12.map(z => z.min)) < 16 || !S.some(z => last3.has(z.g))) continue;
-      cand.push([+pid, S[0].name, tm, S.length, [r1(mean(l12.map(z => z.min))), r1(mean(l12.map(z => z.pts))), r1(mean(l12.map(z => z.reb))), r1(mean(l12.map(z => z.ast))), r1(mean(l12.map(z => z.tpm)))],
-        pvPrev.get(pid) ?? null, l12.map(z => [+z.d.slice(5).replace('-', ''), z.opp, z.home ? 1 : 0, Math.round(z.min), z.pts, z.reb, z.ast, z.tpm])]);
+      cand.push(row(pid, S, tm, S.length));
     }
-    cand.sort((a, b) => b[4][0] - a[4][0]); p.push(...cand.slice(0, 9));
+    cand.sort((a, b) => b[4][0] - a[4][0]); const reg = cand.slice(0, 9);
+    const ret = AUGMENT ? [] : returners(tm, new Set(reg.map(x => String(x[0]))));
+    p.push(...reg, ...ret); added.push(...ret.map(x => x[1] + ' (' + tm + ', ' + x[3] + ' g)'));
+  }
+  if (AUGMENT) {                                                        // keep the desktop slate's players, only add returners
+    p.length = 0; p.push(...(P0.p || []));
+    const have = new Set(p.map(x => String(x[0])));
+    for (const tm of slate.flat()) { const ret = returners(tm, have); p.push(...ret); added.push(...ret.map(x => x[1] + ' (' + tm + ', ' + x[3] + ' g)')); }
   }
 
   /* ---- outs from the official injury report (Out / Doubtful, tonight's games) ---- */
-  const inj = JSON.parse(fs.readFileSync(path.join(feed, 'data', 'injuries', 'latest.json')));
   const lastSeen = name => { for (const L of Object.values(PL)) if (L[0].name === name) return L[L.length - 1].d; return inj.asof; };
   const outs = (inj.rows || []).filter(r => r[4] && r[4].startsWith(date) && slateTeams.has(r[0]) && /^(Out|Doubtful)$/.test(r[2]) && !/^GLeague/.test(r[3]))
     .map(r => [r[0], r[1], lastSeen(r[1])]);
@@ -153,10 +182,11 @@ function main() {
 
   const ds = { asof, lg, slate, teams, mix, qs, out: outs, p, bt3: P0.bt3, pat, zones, pq, rec: { asof, cols: recCols, t: rec },
     via: { by: 'cloud feed', date, slateFrom: src, injuries: inj.report, carried: 'bt3, pattern models, pq from desktop Gather ' + (P0.asof || 'n/a'), poss: 'Basketball-Reference estimate x1.009 (calibrated to nba.com)' } };
-  const json = JSON.stringify(ds);
+  const dsOut = AUGMENT ? { ...P0, p, aug: { by: 'cloud bridge', at: new Date().toISOString(), added, injuries: inj.report } } : ds;
+  const json = JSON.stringify(dsOut);
   const checksum = require('crypto').createHash('sha256').update(json).digest('hex');
-  fs.writeFileSync(out, JSON.stringify({ json, at: new Date().toISOString(), asof, checksum }));
-  console.log(JSON.stringify({ out, date, asof, games: slate.length, slateFrom: src, players: p.length, outs: outs.length, patGames: pat ? pat.games.length : 0, bytes: json.length, checksum }));
+  fs.writeFileSync(out, JSON.stringify({ json, at: new Date().toISOString(), asof: AUGMENT ? (P0.asof || asof) : asof, checksum }));
+  console.log(JSON.stringify({ out, date, asof, games: slate.length, slateFrom: src, players: p.length, added, augment: AUGMENT, outs: outs.length, patGames: pat ? pat.games.length : 0, bytes: json.length, checksum }));
 }
 function embedded() {
 /* --- embedded: prepare() from claude/simlab-backtest.js (engine-v2.4 era, Nov 30 2026) --- */
